@@ -1,3 +1,5 @@
+**[CraftCloud v3.0.0 for Windows, Linux and macOS](https://github.com/ydtg1993/craft_cloud/releases/tag/v3.0.0)** · [Current guide](../README.md) · This page documents the legacy Python version.
+
 <p align="left">
     <span>
         <b>English</b>

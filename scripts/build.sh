@@ -1,104 +1,61 @@
 #!/usr/bin/env bash
-# Build script for Linux / macOS
-# Usage:  ./scripts/build.sh
-#
-# Prerequisites:
-#   - Python 3.10+ with venv support
-#   - (macOS only) Xcode Command Line Tools for code signing
-#
-# Output:  dist/CraftCloud  (Linux)  or  dist/CraftCloud.app  (macOS)
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-cd "$PROJECT_DIR"
+# The development sandbox may provide snap binaries without the snap launcher.
+if ! go version >/dev/null 2>&1 && [[ -x /snap/go/current/bin/go ]]; then
+  export GOROOT=/snap/go/current
+  export PATH="$GOROOT/bin:$PATH"
+fi
+if ! node --version >/dev/null 2>&1 && [[ -x "$HOME/.cache/craftcloud/node/bin/node" ]]; then
+  export PATH="$HOME/.cache/craftcloud/node/bin:$PATH"
+fi
+go version
+node --version
+export GOMAXPROCS="${GOMAXPROCS:-4}" GOMEMLIMIT="${GOMEMLIMIT:-2600MiB}"
+(
+  cd frontend
+  npm ci --no-audit --no-fund
+  npm run build
+)
+mkdir -p bin
+version=$(node -p "require('./frontend/package.json').version")
+mode="${1:-local}"
+flags=()
+if [[ "$mode" != "native" ]]; then
+  flags=(-tags purego)
+  export CGO_ENABLED=0
+fi
+go test "${flags[@]}" ./...
+go vet "${flags[@]}" ./...
 
-# ── Detect OS ───────────────────────────────────────────────────
-case "$(uname -s)" in
-    Linux*)  OS=linux   ;;
-    Darwin*) OS=macos   ;;
-    *)       echo "Unsupported OS: $(uname -s)" >&2; exit 1 ;;
+build_desktop() {
+  local os="$1" arch="$2" output linker="-s -w -X main.version=$version"
+  case "$os" in
+    windows)
+      output=bin/CraftCloud.exe
+      linker="$linker -H windowsgui"
+      go run ./scripts/icons windows "$arch" "craftcloud_windows_${arch}.syso" "$version" ;;
+    darwin)
+      local app=bin/CraftCloud.app/Contents
+      mkdir -p "$app/MacOS" "$app/Resources"
+      sed "s/@VERSION@/$version/g" scripts/Info.plist > "$app/Info.plist"
+      go run ./scripts/icons darwin "$arch" "$app/Resources/CraftCloud.icns" "$version"
+      output="$app/MacOS/CraftCloud" ;;
+    linux)
+      output=bin/craftcloud
+      cp frontend/public/cc.png scripts/install-linux.sh bin/ ;;
+    *) echo "Unsupported target $os" >&2; return 1 ;;
+  esac
+  echo "Building $os/$arch -> $output"
+  GOOS="$os" GOARCH="$arch" go build -trimpath -buildvcs=false "${flags[@]}" -ldflags="$linker" -o "$output" .
+}
+case "$mode" in
+  all)
+    build_desktop linux amd64
+    build_desktop windows amd64
+    build_desktop darwin arm64 ;;
+  local|native)
+    build_desktop "$(go env GOOS)" "$(go env GOARCH)" ;;
+  *) echo "Usage: bash scripts/build.sh [local|all|native]" >&2; exit 2 ;;
 esac
-echo "==> Building for $OS"
-
-# ── Python virtual environment ──────────────────────────────────
-VENV_DIR="$PROJECT_DIR/.venv"
-if [ ! -d "$VENV_DIR" ]; then
-    echo "==> Creating virtual environment..."
-    python3 -m venv "$VENV_DIR"
-fi
-
-# Activate (source-based, works on both Linux and macOS)
-source "$VENV_DIR/bin/activate"
-
-# ── Install / update dependencies ───────────────────────────────
-echo "==> Installing dependencies..."
-pip install -q --upgrade pip
-pip install -q -r requirements.txt
-pip install -q pyinstaller
-
-# ── Platform-specific setup ─────────────────────────────────────
-if [ "$OS" = macos ]; then
-    # Ensure .icns icon exists (convert from PNG if needed)
-    if [ ! -f resources/cc.icns ] && [ -f resources/cc512.png ]; then
-        echo "==> Generating cc.icns from cc512.png..."
-        mkdir -p /tmp/cc.iconset
-        sips -z 16 16   resources/cc512.png --out /tmp/cc.iconset/icon_16x16.png      2>/dev/null || true
-        sips -z 32 32   resources/cc512.png --out /tmp/cc.iconset/icon_16x16@2x.png   2>/dev/null || true
-        sips -z 32 32   resources/cc512.png --out /tmp/cc.iconset/icon_32x32.png      2>/dev/null || true
-        sips -z 64 64   resources/cc512.png --out /tmp/cc.iconset/icon_32x32@2x.png   2>/dev/null || true
-        sips -z 128 128 resources/cc512.png --out /tmp/cc.iconset/icon_128x128.png    2>/dev/null || true
-        sips -z 256 256 resources/cc512.png --out /tmp/cc.iconset/icon_128x128@2x.png 2>/dev/null || true
-        sips -z 256 256 resources/cc512.png --out /tmp/cc.iconset/icon_256x256.png    2>/dev/null || true
-        sips -z 512 512 resources/cc512.png --out /tmp/cc.iconset/icon_256x256@2x.png 2>/dev/null || true
-        sips -z 512 512 resources/cc512.png --out /tmp/cc.iconset/icon_512x512.png    2>/dev/null || true
-        iconutil -c icns /tmp/cc.iconset -o resources/cc.icns 2>/dev/null || {
-            echo "==> WARNING: iconutil failed, using PNG fallback"
-            cp resources/cc512.png resources/cc.icns
-        }
-        rm -rf /tmp/cc.iconset
-    fi
-
-    # ── ffmpeg (macOS) ────────────────────────────────────────
-    if [ ! -f scripts/ffmpeg ]; then
-        echo "==> Downloading ffmpeg..."
-        curl -sL "https://evermeet.cx/ffmpeg/getrelease/zip" -o /tmp/ffmpeg.zip
-        unzip -q /tmp/ffmpeg.zip -d scripts/
-        rm /tmp/ffmpeg.zip
-    fi
-elif [ "$OS" = linux ]; then
-    # ── ffmpeg (Linux) ────────────────────────────────────────
-    if [ ! -f scripts/ffmpeg ]; then
-        echo "==> Downloading ffmpeg..."
-        curl -sL "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -o /tmp/ffmpeg.tar.xz
-        tar xf /tmp/ffmpeg.tar.xz -C /tmp
-        cp /tmp/ffmpeg-*-amd64-static/ffmpeg scripts/ffmpeg
-        rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg-*-amd64-static
-    fi
-fi
-
-# ── Clean previous build ────────────────────────────────────────
-echo "==> Cleaning previous build..."
-rm -rf build dist
-
-# ── Run PyInstaller ─────────────────────────────────────────────
-echo "==> Running PyInstaller..."
-pyinstaller --clean --noconfirm CraftCloud.spec
-
-# ── Post-build ──────────────────────────────────────────────────
-if [ "$OS" = macos ]; then
-    TARGET="dist/CraftCloud.app"
-    echo "==> macOS .app bundle:  $TARGET"
-    # Remove quarantine attribute (if downloaded/transferred)
-    xattr -cr "$TARGET" 2>/dev/null || true
-elif [ "$OS" = linux ]; then
-    TARGET="dist/CraftCloud"
-    echo "==> Linux executable:  $TARGET"
-    # Make executable
-    chmod +x "$TARGET/CraftCloud" 2>/dev/null || true
-fi
-
-echo ""
-echo "========================================"
-echo "  Build complete: $TARGET"
-echo "========================================"

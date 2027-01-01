@@ -1,3 +1,5 @@
+**[CraftCloud v3.0.0 下载](https://github.com/ydtg1993/craft_cloud/releases/tag/v3.0.0)** · [新版说明](../README.md) · 本页保留 Python 旧版文档。
+
 <p align="left">
     <a href="readme.md">
         English
